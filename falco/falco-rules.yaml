@@ -1,0 +1,285 @@
+# Custom Falco Rules for Hardened Container Platform
+# These rules detect runtime security threats in containerized workloads
+
+# ============================================================================
+# PRIVILEGE ESCALATION DETECTION
+# ============================================================================
+
+- rule: Privilege Escalation via Sudo
+  desc: Detect privilege escalation attempts using sudo
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (sudo, su)
+  output: >
+    Privilege escalation attempt detected via sudo
+    (user=%user.name command=%proc.cmdline container_id=%container.id
+    container_name=%container.name image=%container.image.repository)
+  priority: CRITICAL
+  tags: [privilege_escalation, mitre_privilege_escalation]
+
+- rule: Setuid or Setgid Bit Set
+  desc: Detect setting setuid or setgid bits on files
+  condition: >
+    spawned_process and
+    container and
+    (proc.cmdline contains "chmod +s" or
+     proc.cmdline contains "chmod u+s" or
+     proc.cmdline contains "chmod g+s")
+  output: >
+    Setuid/setgid bit set on file
+    (user=%user.name command=%proc.cmdline container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [privilege_escalation]
+
+- rule: Container Running as Root
+  desc: Detect containers running with root privileges
+  condition: >
+    spawned_process and
+    container and
+    user.uid = 0
+  output: >
+    Container running as root user
+    (user=%user.name proc=%proc.name container_id=%container.id
+    container_name=%container.name image=%container.image.repository)
+  priority: WARNING
+  tags: [security_best_practices]
+
+# ============================================================================
+# SENSITIVE FILE ACCESS
+# ============================================================================
+
+- rule: Read Sensitive File
+  desc: Detect reading of sensitive system files
+  condition: >
+    open_read and
+    container and
+    fd.name in (/etc/shadow, /etc/sudoers, /etc/pam.conf, /etc/security/pwquality.conf)
+  output: >
+    Sensitive file opened for reading
+    (user=%user.name file=%fd.name proc=%proc.name container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [file_access, sensitive_data]
+
+- rule: Write to Sensitive File
+  desc: Detect writing to sensitive system files
+  condition: >
+    open_write and
+    container and
+    fd.name in (/etc/passwd, /etc/shadow, /etc/sudoers, /etc/hosts, /etc/hostname)
+  output: >
+    Sensitive file opened for writing
+    (user=%user.name file=%fd.name proc=%proc.name container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [file_access, sensitive_data]
+
+- rule: Read SSH Keys
+  desc: Detect reading of SSH private keys
+  condition: >
+    open_read and
+    container and
+    (fd.name glob "/root/.ssh/*" or
+     fd.name glob "/home/*/.ssh/id_rsa" or
+     fd.name glob "/home/*/.ssh/id_dsa")
+  output: >
+    SSH private key accessed
+    (user=%user.name file=%fd.name proc=%proc.name container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [credential_access]
+
+# ============================================================================
+# NETWORK ACTIVITY
+# ============================================================================
+
+- rule: Unexpected Outbound Connection
+  desc: Detect unexpected outbound network connections
+  condition: >
+    outbound and
+    container and
+    not fd.sip in (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+  output: >
+    Unexpected outbound connection from container
+    (user=%user.name proc=%proc.name dest_ip=%fd.rip dest_port=%fd.rport
+    container_id=%container.id container_name=%container.name)
+  priority: WARNING
+  tags: [network, exfiltration]
+
+- rule: Reverse Shell Detected
+  desc: Detect potential reverse shell connections
+  condition: >
+    spawned_process and
+    container and
+    ((proc.name in (bash, sh, zsh) and
+      (proc.args contains "-i" or proc.args contains "/dev/tcp")) or
+     (proc.name = nc and proc.args contains "-e"))
+  output: >
+    Potential reverse shell detected
+    (user=%user.name command=%proc.cmdline container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [network, command_and_control]
+
+- rule: Port Scanning Detected
+  desc: Detect port scanning activity
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (nmap, masscan, zmap, nc, netcat)
+  output: >
+    Port scanning tool executed
+    (user=%user.name tool=%proc.name command=%proc.cmdline
+    container_id=%container.id container_name=%container.name)
+  priority: WARNING
+  tags: [network, reconnaissance]
+
+# ============================================================================
+# SHELL EXECUTION
+# ============================================================================
+
+- rule: Shell Spawned in Container
+  desc: Detect shell execution in container
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (bash, sh, zsh, ksh, csh, tcsh)
+  output: >
+    Shell spawned in container
+    (user=%user.name shell=%proc.name parent=%proc.pname
+    container_id=%container.id container_name=%container.name
+    image=%container.image.repository)
+  priority: WARNING
+  tags: [execution]
+
+- rule: Interactive Shell in Container
+  desc: Detect interactive shell sessions
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (bash, sh) and
+    proc.args contains "-i"
+  output: >
+    Interactive shell session started
+    (user=%user.name command=%proc.cmdline container_id=%container.id
+    container_name=%container.name)
+  priority: WARNING
+  tags: [execution]
+
+# ============================================================================
+# BINARY EXECUTION FROM SUSPICIOUS LOCATIONS
+# ============================================================================
+
+- rule: Binary Execution from Tmp
+  desc: Detect execution of binaries from /tmp directory
+  condition: >
+    spawned_process and
+    container and
+    (proc.exe startswith "/tmp/" or
+     proc.exe startswith "/var/tmp/" or
+     proc.exe startswith "/dev/shm/")
+  output: >
+    Binary executed from temporary directory
+    (user=%user.name binary=%proc.exe command=%proc.cmdline
+    container_id=%container.id container_name=%container.name)
+  priority: CRITICAL
+  tags: [execution, malware]
+
+- rule: Download and Execute
+  desc: Detect downloading and executing files
+  condition: >
+    spawned_process and
+    container and
+    ((proc.name in (wget, curl) and proc.args contains "|") or
+     (proc.pname in (wget, curl) and proc.name in (bash, sh, python)))
+  output: >
+    Download and execute pattern detected
+    (user=%user.name command=%proc.cmdline parent=%proc.pname
+    container_id=%container.id container_name=%container.name)
+  priority: CRITICAL
+  tags: [execution, malware]
+
+# ============================================================================
+# CONTAINER ESCAPE ATTEMPTS
+# ============================================================================
+
+- rule: Container Escape via Proc
+  desc: Detect container escape attempts via /proc
+  condition: >
+    open_read and
+    container and
+    (fd.name startswith "/proc/self/exe" or
+     fd.name startswith "/proc/self/root")
+  output: >
+    Potential container escape attempt via /proc
+    (user=%user.name file=%fd.name proc=%proc.name
+    container_id=%container.id container_name=%container.name)
+  priority: CRITICAL
+  tags: [container_escape]
+
+- rule: Mount Syscall in Container
+  desc: Detect mount syscalls in containers
+  condition: >
+    evt.type = mount and
+    container
+  output: >
+    Mount syscall detected in container
+    (user=%user.name proc=%proc.name container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [container_escape]
+
+# ============================================================================
+# PACKAGE MANAGEMENT
+# ============================================================================
+
+- rule: Package Manager Execution
+  desc: Detect package manager execution in running container
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (apt, apt-get, yum, dnf, apk, pip, npm, gem)
+  output: >
+    Package manager executed in running container
+    (user=%user.name package_manager=%proc.name command=%proc.cmdline
+    container_id=%container.id container_name=%container.name)
+  priority: WARNING
+  tags: [software_deployment]
+
+# ============================================================================
+# CRYPTOMINING DETECTION
+# ============================================================================
+
+- rule: Crypto Mining Detected
+  desc: Detect cryptocurrency mining activity
+  condition: >
+    spawned_process and
+    container and
+    (proc.name in (xmrig, minerd, cpuminer, ethminer, ccminer) or
+     proc.cmdline contains "stratum+tcp" or
+     proc.cmdline contains "pool.minergate.com")
+  output: >
+    Cryptocurrency mining detected
+    (user=%user.name proc=%proc.name command=%proc.cmdline
+    container_id=%container.id container_name=%container.name)
+  priority: CRITICAL
+  tags: [malware, resource_hijacking]
+
+# ============================================================================
+# KERNEL MODULE LOADING
+# ============================================================================
+
+- rule: Kernel Module Load
+  desc: Detect loading of kernel modules
+  condition: >
+    spawned_process and
+    container and
+    proc.name in (insmod, modprobe)
+  output: >
+    Kernel module load attempt
+    (user=%user.name command=%proc.cmdline container_id=%container.id
+    container_name=%container.name)
+  priority: CRITICAL
+  tags: [persistence, privilege_escalation]
